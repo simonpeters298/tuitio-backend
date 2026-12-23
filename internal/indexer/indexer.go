@@ -313,13 +313,20 @@ func (ix *Indexer) recordActivity(ctx context.Context, events []rpc.Event) {
 		}
 		// GrantCreated arrives without a timestamp; use the attested-free
 		// fields as-is. The activity row keeps the raw payload.
-		if err := ix.store.RecordActivity(ctx, int64(ev.Ledger), ev.TxHash, ev.ContractID, name, decoded, ev.Value); err != nil {
+		id, inserted, err := ix.store.RecordActivityEvent(ctx, int64(ev.Ledger), ev.TxHash, ev.ContractID, name, decoded, ev.Value)
+		if err != nil {
 			slog.Default().ErrorContext(ctx, "indexer record activity", "ledger", ev.Ledger, "error", err)
 			return
+		}
+		if !inserted {
+			// A replayed event that is already in the audit feed must not be
+			// published again to live subscribers.
+			continue
 		}
 		if ix.broker != nil {
 			if raw, mErr := json.Marshal(decoded); mErr == nil {
 				ix.broker.Publish(activity.Event{
+					ID:       id,
 					Ledger:   int64(ev.Ledger),
 					TxHash:   ev.TxHash,
 					Contract: ev.ContractID,

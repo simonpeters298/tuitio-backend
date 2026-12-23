@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -85,6 +87,34 @@ func newTestServer(t *testing.T) *Server {
 		t.Fatalf("apply: %v", err)
 	}
 	return New(st)
+}
+
+// newTestStoreOnPort boots an isolated Postgres on a dedicated port and closes
+// both the pool and the server during cleanup. Dedicated ports keep parallel
+// packages (and back-to-back tests in this package) from fighting over the
+// same embedded server.
+func newTestStoreOnPort(t *testing.T, port uint32) *store.Store {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := embeddedpostgres.DefaultConfig().
+		RuntimePath(dir).DataPath(dir + "/data").
+		Username("tuitio").Password("tuitio").Database("tuitio").
+		Port(port).Logger(io.Discard)
+	pg := embeddedpostgres.NewDatabase(cfg)
+	if err := pg.Start(); err != nil {
+		t.Fatalf("start embedded postgres: %v", err)
+	}
+	dsn := fmt.Sprintf("postgres://tuitio:tuitio@localhost:%d/tuitio?sslmode=disable", port)
+	st, err := store.Connect(context.Background(), dsn)
+	if err != nil {
+		_ = pg.Stop()
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() {
+		st.Close()
+		_ = pg.Stop()
+	})
+	return st
 }
 
 // TestInstitutionStatsHandler verifies the per-school stats endpoint aggregates
@@ -263,6 +293,45 @@ func TestReadyzNilStore(t *testing.T) {
 	}
 }
 
+// TestHealthzAndReadyzIncludeBuildInfo verifies both health responses carry
+// the build version and commit SHA, including failure responses, so an
+// operator can identify the running deployment while it is unhealthy.
+func TestHealthzAndReadyzIncludeBuildInfo(t *testing.T) {
+	srv := New(nil).WithBuildInfo("1.2.3", "deadbeef")
+	for _, path := range []string{"/healthz", "/readyz"} {
+		rec := httptest.NewRecorder()
+		srv.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%s: decode: %v", path, err)
+		}
+		if body["version"] != "1.2.3" {
+			t.Errorf("%s: version = %v, want 1.2.3", path, body["version"])
+		}
+		if body["commit"] != "deadbeef" {
+			t.Errorf("%s: commit = %v, want deadbeef", path, body["commit"])
+		}
+	}
+}
+
+// TestHealthzIncludesBuildInfoSuccess checks the healthy liveness response also
+// reports the build metadata alongside status ok.
+func TestHealthzIncludesBuildInfoSuccess(t *testing.T) {
+	srv := newTestServer(t).WithBuildInfo("2.0.0", "cafebabe")
+	rec := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body["status"] != "ok" || body["version"] != "2.0.0" || body["commit"] != "cafebabe" {
+		t.Errorf("body = %v, want status ok with version/commit", body)
+	}
+}
+
 // TestReadyzReflectsIndexerProgress checks the probe reports not-ready before
 // the indexer has recorded any progress, then ready once it has advanced
 // recently — the distinction a platform health check needs.
@@ -354,6 +423,208 @@ func TestUnknownPathStillNotFound(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("unknown path status = %d, want 404", rec.Code)
+	}
+}
+
+// nextSSEFrame reads SSE lines until a data: line and returns the id: line's
+// value (if any) plus the data payload. It fails the test if the stream ends
+// before a data frame arrives (for example when the request context times out).
+func nextSSEFrame(t *testing.T, sc *bufio.Scanner) (id, data string) {
+	t.Helper()
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "id:") {
+			id = strings.TrimSpace(strings.TrimPrefix(line, "id:"))
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			return id, strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		}
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatalf("scan SSE stream: %v", err)
+	}
+	t.Fatal("SSE stream closed before a data frame arrived")
+	return "", ""
+}
+
+// TestActivityStreamFiltersByContractAndEvent checks both query filters apply
+// to live delivery and that non-matching events are not sent to the client.
+func TestActivityStreamFiltersByContractAndEvent(t *testing.T) {
+	broker := activity.NewBroker(16)
+	srv := &Server{store: nil, broker: broker}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		ts.URL+"/api/activity/stream?contract=CESCROW&event=TermAttested", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	// Neither of these matches both filters; only the third should arrive.
+	broker.Publish(activity.Event{ID: 1, Contract: "CREGISTRY", Event: "TermAttested", Payload: json.RawMessage(`{"marker":"wrong-contract"}`), SeenAt: time.Now()})
+	broker.Publish(activity.Event{ID: 2, Contract: "CESCROW", Event: "GrantCreated", Payload: json.RawMessage(`{"marker":"wrong-event"}`), SeenAt: time.Now()})
+	broker.Publish(activity.Event{ID: 3, Contract: "CESCROW", Event: "TermAttested", Ledger: 33, Payload: json.RawMessage(`{"marker":"match"}`), SeenAt: time.Now()})
+
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	id, data := nextSSEFrame(t, sc)
+	if id != "3" {
+		t.Errorf("SSE id line = %q, want 3", id)
+	}
+	var ev activity.Event
+	if err := json.Unmarshal([]byte(data), &ev); err != nil {
+		t.Fatalf("decode event: %v", err)
+	}
+	if ev.ID != 3 || ev.Contract != "CESCROW" || ev.Event != "TermAttested" {
+		t.Errorf("received event = %+v, want only matching id 3", ev)
+	}
+}
+
+// TestActivityStreamRejectsInvalidLastEventID checks a malformed resume header
+// is a client error before any stream headers are sent.
+func TestActivityStreamRejectsInvalidLastEventID(t *testing.T) {
+	srv := &Server{store: nil, broker: activity.NewBroker(4)}
+	for _, raw := range []string{"abc", "-1"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/activity/stream", nil)
+		req.Header.Set("Last-Event-ID", raw)
+		rec := httptest.NewRecorder()
+		srv.Routes().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("Last-Event-ID %q: status = %d, want 400", raw, rec.Code)
+		}
+	}
+}
+
+// TestActivityStreamResumesFromLastEventID seeds stored activity, reconnects
+// with Last-Event-ID and checks every newer event replays in id order before
+// live events resume, with duplicates suppressed.
+func TestActivityStreamResumesFromLastEventID(t *testing.T) {
+	st := newTestStoreOnPort(t, 9884)
+	ctx := context.Background()
+	id1, _, err := st.RecordActivityEvent(ctx, 10, "tx1", "registry", "institution_registered", map[string]any{"n": 1}, "")
+	if err != nil {
+		t.Fatalf("seed 1: %v", err)
+	}
+	id2, _, err := st.RecordActivityEvent(ctx, 11, "tx2", "escrow", "term_attested", map[string]any{"n": 2}, "")
+	if err != nil {
+		t.Fatalf("seed 2: %v", err)
+	}
+	id3, _, err := st.RecordActivityEvent(ctx, 12, "tx3", "escrow", "grant_created", map[string]any{"n": 3}, "")
+	if err != nil {
+		t.Fatalf("seed 3: %v", err)
+	}
+
+	broker := activity.NewBroker(16)
+	srv := &Server{store: st, broker: broker}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, ts.URL+"/api/activity/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Last-Event-ID", strconv.FormatInt(id1, 10))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for _, wantID := range []int64{id2, id3} {
+		id, data := nextSSEFrame(t, sc)
+		if id != strconv.FormatInt(wantID, 10) {
+			t.Fatalf("replayed SSE id = %q, want %d", id, wantID)
+		}
+		var ev activity.Event
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			t.Fatalf("decode replayed event: %v", err)
+		}
+		if ev.ID != wantID {
+			t.Errorf("replayed event id = %d, want %d", ev.ID, wantID)
+		}
+	}
+
+	// A live event after resume must arrive too; a duplicate of an already
+	// replayed id must be suppressed.
+	id4, _, err := st.RecordActivityEvent(ctx, 13, "tx4", "escrow", "term_released", map[string]any{"n": 4}, "")
+	if err != nil {
+		t.Fatalf("seed 4: %v", err)
+	}
+	broker.Publish(activity.Event{ID: id3, Ledger: 12, TxHash: "tx3", Contract: "escrow", Event: "grant_created", Payload: json.RawMessage(`{}`), SeenAt: time.Now()})
+	broker.Publish(activity.Event{ID: id4, Ledger: 13, TxHash: "tx4", Contract: "escrow", Event: "term_released", Payload: json.RawMessage(`{}`), SeenAt: time.Now()})
+
+	id, _ := nextSSEFrame(t, sc)
+	if id != strconv.FormatInt(id4, 10) {
+		t.Fatalf("live SSE id after resume = %q, want %d", id, id4)
+	}
+}
+
+// TestActivityStreamReplayHonoursFilters checks Last-Event-ID replay applies
+// the same contract/event filters as the live stream.
+func TestActivityStreamReplayHonoursFilters(t *testing.T) {
+	st := newTestStoreOnPort(t, 9885)
+	ctx := context.Background()
+	if _, _, err := st.RecordActivityEvent(ctx, 20, "txA", "CREGISTRY", "TermAttested", map[string]any{"n": 1}, ""); err != nil {
+		t.Fatalf("seed 1: %v", err)
+	}
+	if _, _, err := st.RecordActivityEvent(ctx, 21, "txB", "CESCROW", "TermAttested", map[string]any{"n": 2}, ""); err != nil {
+		t.Fatalf("seed 2: %v", err)
+	}
+	wantID, _, err := st.RecordActivityEvent(ctx, 22, "txC", "CESCROW", "GrantCreated", map[string]any{"n": 3}, "")
+	if err != nil {
+		t.Fatalf("seed 3: %v", err)
+	}
+
+	broker := activity.NewBroker(16)
+	srv := &Server{store: st, broker: broker}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet,
+		ts.URL+"/api/activity/stream?contract=CESCROW&event=GrantCreated", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Last-Event-ID", "0")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	id, data := nextSSEFrame(t, sc)
+	if id != strconv.FormatInt(wantID, 10) {
+		t.Fatalf("filtered replay id = %q, want %d", id, wantID)
+	}
+	var ev activity.Event
+	if err := json.Unmarshal([]byte(data), &ev); err != nil {
+		t.Fatalf("decode replayed event: %v", err)
+	}
+	if ev.Contract != "CESCROW" || ev.Event != "GrantCreated" || ev.Ledger != 22 {
+		t.Errorf("filtered replay event = %+v, want CESCROW/GrantCreated ledger 22", ev)
 	}
 }
 

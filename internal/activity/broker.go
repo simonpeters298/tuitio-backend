@@ -14,6 +14,7 @@ import (
 // it records the corresponding row. It mirrors store.Activity so clients can
 // treat streamed events identically to the rows returned by GET /api/activity.
 type Event struct {
+	ID       int64           `json:"id"`
 	Ledger   int64           `json:"ledger"`
 	TxHash   string          `json:"tx_hash"`
 	Contract string          `json:"contract"`
@@ -32,6 +33,7 @@ type Event struct {
 type Broker struct {
 	mu          sync.RWMutex
 	subscribers map[chan Event]struct{}
+	filters     map[chan Event]func(Event) bool
 	bufSize     int
 }
 
@@ -43,6 +45,7 @@ func NewBroker(bufSize int) *Broker {
 	}
 	return &Broker{
 		subscribers: make(map[chan Event]struct{}),
+		filters:     make(map[chan Event]func(Event) bool),
 		bufSize:     bufSize,
 	}
 }
@@ -52,9 +55,20 @@ func NewBroker(bufSize int) *Broker {
 // disconnects (for example from r.Context().Done()) so the subscription is
 // reclaimed.
 func (b *Broker) Subscribe() (<-chan Event, func()) {
+	return b.SubscribeFiltered(nil)
+}
+
+// SubscribeFiltered registers a subscriber that only receives events for which
+// match returns true. A nil match accepts every event, identical to Subscribe.
+// Filtered-out events never enter the subscriber's buffer, so a client that
+// cares about one contract or event type does not pay for unrelated traffic.
+func (b *Broker) SubscribeFiltered(match func(Event) bool) (<-chan Event, func()) {
 	ch := make(chan Event, b.bufSize)
 	b.mu.Lock()
 	b.subscribers[ch] = struct{}{}
+	if match != nil {
+		b.filters[ch] = match
+	}
 	b.mu.Unlock()
 	cancel := func() {
 		b.mu.Lock()
@@ -63,6 +77,7 @@ func (b *Broker) Subscribe() (<-chan Event, func()) {
 			return
 		}
 		delete(b.subscribers, ch)
+		delete(b.filters, ch)
 		close(ch)
 	}
 	return ch, cancel
@@ -76,6 +91,9 @@ func (b *Broker) Publish(ev Event) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	for ch := range b.subscribers {
+		if match, ok := b.filters[ch]; ok && !match(ev) {
+			continue
+		}
 		select {
 		case ch <- ev:
 			// delivered

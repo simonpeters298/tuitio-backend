@@ -3,36 +3,20 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
-	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
 	"github.com/tetedu/tuitio-backend/internal/store"
 )
 
 // newTestStoreForAPI boots an isolated Postgres so the pagination handlers can
 // be exercised against a real database, mirroring the store package's own tests.
+// Port 9883 is reserved for this package so it cannot collide with the store
+// package's 9876/9877 servers running in parallel under `go test ./...`.
 func newTestStoreForAPI(t *testing.T) *store.Store {
 	t.Helper()
-	dir := t.TempDir()
-	cfg := embeddedpostgres.DefaultConfig().
-		RuntimePath(dir).
-		DataPath(dir + "/data").
-		Username("tuitio").Password("tuitio").Database("tuitio").
-		Port(9877).
-		Logger(io.Discard)
-	pg := embeddedpostgres.NewDatabase(cfg)
-	if err := pg.Start(); err != nil {
-		t.Fatalf("start embedded postgres: %v", err)
-	}
-	t.Cleanup(func() { _ = pg.Stop() })
-	st, err := store.Connect(context.Background(), "postgres://tuitio:tuitio@localhost:9877/tuitio?sslmode=disable")
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	return st
+	return newTestStoreOnPort(t, 9883)
 }
 
 func seedPaginationData(t *testing.T, st *store.Store) {

@@ -141,7 +141,13 @@ func openAPIPaths() map[string]any {
 		"/api/activity/stream": map[string]any{
 			"get": map[string]any{
 				"summary":     "Server-Sent Events stream of live indexed activity",
+				"description": "Each frame carries an id: line and a data: JSON activity event. Optional query params filter by exact contract and event name. Send the last received id in the Last-Event-ID header on reconnect to replay missed events from the store.",
 				"operationId": "streamActivity",
+				"parameters": []map[string]any{
+					queryParam("contract", "Only stream events from this contract address"),
+					queryParam("event", "Only stream events with this exact event name"),
+					headerParam("Last-Event-ID", "Id of the last event the client received; replay newer stored events on reconnect"),
+				},
 				"responses": map[string]any{
 					"200": map[string]any{
 						"description": "A text/event-stream of activity events",
@@ -151,6 +157,7 @@ func openAPIPaths() map[string]any {
 							},
 						},
 					},
+					"400": errorResponse(),
 					"503": errorResponse(),
 				},
 			},
@@ -197,8 +204,12 @@ func openAPISchemas() map[string]any {
 			"properties": map[string]any{"error": str()},
 		},
 		"Status": map[string]any{
-			"type":       "object",
-			"properties": map[string]any{"status": str()},
+			"type": "object",
+			"properties": map[string]any{
+				"status":  str(),
+				"version": str(),
+				"commit":  str(),
+			},
 		},
 		"Readiness": map[string]any{
 			"type": "object",
@@ -207,6 +218,8 @@ func openAPISchemas() map[string]any {
 				"reason":        str(),
 				"lag_ledgers":   integer(),
 				"stale_seconds": nullable("integer", ""),
+				"version":       str(),
+				"commit":        str(),
 			},
 		},
 		"ServiceDescriptor": map[string]any{
@@ -218,6 +231,8 @@ func openAPISchemas() map[string]any {
 				"endpoints":   map[string]any{"type": "array", "items": str()},
 				"app":         str(),
 				"repository":  str(),
+				"version":     str(),
+				"commit":      str(),
 			},
 		},
 		"Institution": map[string]any{
@@ -292,6 +307,7 @@ func openAPISchemas() map[string]any {
 		"Activity": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
+				"id":       integer(),
 				"ledger":   integer(),
 				"tx_hash":  str(),
 				"contract": str(),
@@ -368,6 +384,16 @@ func pathParam(name, desc string) map[string]any {
 		"name":        name,
 		"in":          "path",
 		"required":    true,
+		"description": desc,
+		"schema":      map[string]any{"type": "string"},
+	}
+}
+
+func headerParam(name, desc string) map[string]any {
+	return map[string]any{
+		"name":        name,
+		"in":          "header",
+		"required":    false,
 		"description": desc,
 		"schema":      map[string]any{"type": "string"},
 	}

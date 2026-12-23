@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -170,6 +171,10 @@ CREATE TABLE IF NOT EXISTS activity (
     seen_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE activity ADD COLUMN IF NOT EXISTS event_xdr TEXT;
+-- Monotonic sequence used as the SSE event id so a reconnecting client can
+-- resume from Last-Event-ID and replay every newer row from the store.
+ALTER TABLE activity ADD COLUMN IF NOT EXISTS id BIGSERIAL;
+CREATE UNIQUE INDEX IF NOT EXISTS activity_id_idx ON activity (id);
 CREATE INDEX IF NOT EXISTS activity_ledger_idx ON activity (ledger DESC);
 
 -- Covering indexes for the hot list queries: GrantsPage filters on sponsor,
@@ -463,21 +468,43 @@ func (s *Store) ReconcileInstitution(ctx context.Context, i Institution) error {
 // identity so replays are no-ops. The optional eventXDR preserves the raw
 // envelope so any decoding can be re-derived and audited later.
 func (s *Store) RecordActivity(ctx context.Context, ledger int64, txHash, contract, event string, payload any, eventXDR string) error {
+	_, _, err := s.RecordActivityEvent(ctx, ledger, txHash, contract, event, payload, eventXDR)
+	return err
+}
+
+// RecordActivityEvent is RecordActivity returning the stored row's sequence id
+// and whether the insert was new. A duplicate replay returns the existing id
+// with inserted=false, so the indexer can avoid publishing a second live event
+// for a row that was already recorded.
+func (s *Store) RecordActivityEvent(ctx context.Context, ledger int64, txHash, contract, event string, payload any, eventXDR string) (id int64, inserted bool, err error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	key := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s|%s|%s", ledger, txHash, contract, event, raw)))
+	keyHex := hex.EncodeToString(key[:])
 	var xdrVal *string
 	if eventXDR != "" {
 		xdrVal = &eventXDR
 	}
-	_, err = s.pool.Exec(ctx, `
+	err = s.pool.QueryRow(ctx, `
 		INSERT INTO activity (event_key, ledger, tx_hash, contract, event, payload, event_xdr)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (event_key) DO NOTHING`,
-		hex.EncodeToString(key[:]), ledger, txHash, contract, event, raw, xdrVal)
-	return err
+		ON CONFLICT (event_key) DO NOTHING
+		RETURNING id`,
+		keyHex, ledger, txHash, contract, event, raw, xdrVal).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The event was already recorded; return its id without inserting again.
+		err = s.pool.QueryRow(ctx, `SELECT id FROM activity WHERE event_key = $1`, keyHex).Scan(&id)
+		if err != nil {
+			return 0, false, err
+		}
+		return id, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return id, true, nil
 }
 
 // ----- read model types ------------------------------------------------------
@@ -526,6 +553,7 @@ type DueTerm struct {
 }
 
 type Activity struct {
+	ID       int64           `json:"id"`
 	Ledger   int64           `json:"ledger"`
 	TxHash   string          `json:"tx_hash"`
 	Contract string          `json:"contract"`
@@ -705,7 +733,7 @@ func (s *Store) Activity(ctx context.Context, limit int) ([]Activity, error) {
 		limit = 50
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT ledger, tx_hash, contract, event, payload, seen_at, event_xdr
+		SELECT id, ledger, tx_hash, contract, event, payload, seen_at, event_xdr
 		FROM activity ORDER BY ledger DESC, seen_at DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
@@ -714,7 +742,44 @@ func (s *Store) Activity(ctx context.Context, limit int) ([]Activity, error) {
 	var out []Activity
 	for rows.Next() {
 		var a Activity
-		if err := rows.Scan(&a.Ledger, &a.TxHash, &a.Contract, &a.Event, &a.Payload, &a.SeenAt, &a.EventXDR); err != nil {
+		if err := rows.Scan(&a.ID, &a.Ledger, &a.TxHash, &a.Contract, &a.Event, &a.Payload, &a.SeenAt, &a.EventXDR); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ActivityAfter returns up to limit activity rows with an id greater than
+// afterID in ascending id order, optionally filtered by exact contract and
+// event name. It backs SSE Last-Event-ID replay so a reconnecting client gets
+// every missed row in the order it was recorded.
+func (s *Store) ActivityAfter(ctx context.Context, afterID int64, contract, event string, limit int) ([]Activity, error) {
+	if limit < 1 || limit > 1000 {
+		limit = 500
+	}
+	args := []any{afterID}
+	query := `SELECT id, ledger, tx_hash, contract, event, payload, seen_at FROM activity WHERE id > $1`
+	if contract != "" {
+		args = append(args, contract)
+		query += fmt.Sprintf(` AND contract = $%d`, len(args))
+	}
+	if event != "" {
+		args = append(args, event)
+		query += fmt.Sprintf(` AND event = $%d`, len(args))
+	}
+	query += fmt.Sprintf(` ORDER BY id ASC LIMIT $%d`, len(args)+1)
+	args = append(args, limit)
+
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Activity
+	for rows.Next() {
+		var a Activity
+		if err := rows.Scan(&a.ID, &a.Ledger, &a.TxHash, &a.Contract, &a.Event, &a.Payload, &a.SeenAt); err != nil {
 			return nil, err
 		}
 		out = append(out, a)

@@ -223,7 +223,7 @@ func (s *Store) GrantsPage(ctx context.Context, sponsor, institution, status, cu
 // feed no longer returns the whole table in one response.
 func (s *Store) ActivityPage(ctx context.Context, cursor string, limit int) ([]Activity, string, error) {
 	args := []any{}
-	query := `SELECT ledger, tx_hash, contract, event, payload, seen_at FROM activity`
+	query := `SELECT id, ledger, tx_hash, contract, event, payload, seen_at FROM activity`
 	if cursor != "" {
 		ledger, seen, err := DecodeActivityCursor(cursor)
 		if err != nil {
@@ -243,7 +243,7 @@ func (s *Store) ActivityPage(ctx context.Context, cursor string, limit int) ([]A
 	var out []Activity
 	for rows.Next() {
 		var a Activity
-		if err := rows.Scan(&a.Ledger, &a.TxHash, &a.Contract, &a.Event, &a.Payload, &a.SeenAt); err != nil {
+		if err := rows.Scan(&a.ID, &a.Ledger, &a.TxHash, &a.Contract, &a.Event, &a.Payload, &a.SeenAt); err != nil {
 			return nil, "", err
 		}
 		out = append(out, a)

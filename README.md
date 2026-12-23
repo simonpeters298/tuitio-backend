@@ -30,8 +30,8 @@ them into a Postgres read model the frontend can query.
 | Endpoint | Description |
 |---|---|
 | `GET /` | service descriptor listing every endpoint |
-| `GET /healthz` | liveness — process up and database reachable |
-| `GET /readyz` | readiness — database reachable *and* the indexer has synced recently (`503` with a `reason` otherwise) |
+| `GET /healthz` | liveness — process up and database reachable; includes `version` and `commit` for the running build |
+| `GET /readyz` | readiness — database reachable *and* the indexer has synced recently (`503` with a `reason` otherwise); includes the same `version` and `commit` |
 | `GET /api/institutions?limit=&cursor=` | registered institutions, keyset-paginated on `(registered_at, address)` |
 | `GET /api/institutions/{address}` | one institution |
 | `GET /api/institutions/{address}/stats` | per-institution grant & term totals (grants_total, terms_released, terms_refunded, total_released, dispute_rate — a share of *attested* terms, since an unattested term has no recorded state to dispute) |
@@ -40,11 +40,38 @@ them into a Postgres read model the frontend can query.
 | `GET /api/grants/{id}` | one grant with escrowed amount |
 | `GET /api/grants/{id}/terms` | every term, defaulting to `pending` like the contract |
 | `GET /api/activity?limit=&cursor=` | raw event audit feed, keyset-paginated on `(ledger, seen_at)` |
-| `GET /api/activity/stream` | Server-Sent Events stream of live activity (text/event-stream) |
+| `GET /api/activity/stream?contract=&event=` | Server-Sent Events stream of live activity (text/event-stream); optional exact-match filters, and `Last-Event-ID` resume replays missed events from the store |
 | `GET /api/stats` | protocol counters |
 | `GET /api/indexer` | indexing progress, lag, skipped history, last reconciliation |
 | `GET /openapi.json` | OpenAPI 3.1 description of every route above; a drift test keeps it in sync |
 | `GET /metrics` | Prometheus metrics (indexer lag, event/RPC counters, request-duration histogram) |
+
+### Activity stream filters and resume
+
+`GET /api/activity/stream` streams each activity event as an SSE frame with both
+an `id:` line and a `data:` line carrying the same JSON shape as
+`GET /api/activity`.
+
+- **Filtering** — `?contract=<address>` and `?event=<name>` restrict the stream to
+exact matches. Both live events and replayed events honour the filters, and
+filtered-out events are dropped before they reach the client.
+- **Resume** — every frame's `id:` is monotonic. If the connection drops, a
+client reconnects with the standard `Last-Event-ID: <id>` header and the server
+replays every stored event newer than that id (matching the same filters) before
+continuing with live events. Events recorded during the replay are buffered and
+duplicates are suppressed by id.
+- **Bad input** — a non-integer or negative `Last-Event-ID` returns `400`.
+
+### Build version in health checks
+
+`GET /healthz` and `GET /readyz` include `version` and `commit` in every
+response, including `503` responses. The Docker build accepts `VERSION` and
+`GIT_SHA` build args (defaulting to `dev` and `unknown`) and injects them with
+`-ldflags`:
+
+```bash
+docker build --build-arg VERSION=1.2.3 --build-arg GIT_SHA=$(git rev-parse HEAD) .
+```
 
 ### List pagination
 

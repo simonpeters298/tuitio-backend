@@ -2,16 +2,19 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/tetedu/tuitio-backend/internal/activity"
+	"github.com/tetedu/tuitio-backend/internal/buildinfo"
 	"github.com/tetedu/tuitio-backend/internal/metrics"
 	"github.com/tetedu/tuitio-backend/internal/store"
 )
@@ -32,10 +35,31 @@ type Server struct {
 	broker        *activity.Broker
 	readyMaxStale time.Duration
 	statsCacheTTL time.Duration
+	version       string
+	commit        string
 }
 
 func New(st *store.Store) *Server {
-	return &Server{store: st, readyMaxStale: defaultReadyMaxStale, statsCacheTTL: defaultStatsCacheTTL}
+	return &Server{
+		store:         st,
+		readyMaxStale: defaultReadyMaxStale,
+		statsCacheTTL: defaultStatsCacheTTL,
+		version:       buildinfo.Version,
+		commit:        buildinfo.Commit,
+	}
+}
+
+// WithBuildInfo overrides the version and commit SHA reported by /healthz,
+// /readyz and the service descriptor. It exists so tests can assert the
+// fields without rebuilding with -ldflags; empty values keep the current one.
+func (s *Server) WithBuildInfo(version, commit string) *Server {
+	if version != "" {
+		s.version = version
+	}
+	if commit != "" {
+		s.commit = commit
+	}
+	return s
 }
 
 // WithStatsCacheTTL sets how long GET /api/stats may serve a cached aggregate
@@ -137,19 +161,29 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 		},
 		"app":        "https://tuitio-frontend.vercel.app",
 		"repository": "https://github.com/tetedu/tuitio-backend",
+		"version":    s.version,
+		"commit":     s.commit,
 	})
+}
+
+// withBuildInfo adds the build version and commit SHA to a health response
+// body so a deployment's exact build is identifiable even when it is failing.
+func (s *Server) withBuildInfo(body map[string]any) map[string]any {
+	body["version"] = s.version
+	body["commit"] = s.commit
+	return body
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil {
-		writeError(w, http.StatusServiceUnavailable, "store not ready")
+		writeJSON(w, http.StatusServiceUnavailable, s.withBuildInfo(map[string]any{"error": "store not ready"}))
 		return
 	}
 	if _, err := s.store.Stats(r.Context()); err != nil {
-		writeError(w, http.StatusServiceUnavailable, "database unavailable")
+		writeJSON(w, http.StatusServiceUnavailable, s.withBuildInfo(map[string]any{"error": "database unavailable"}))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, s.withBuildInfo(map[string]any{"status": "ok"}))
 }
 
 // ready is a readiness probe, distinct from the /healthz liveness probe. The
@@ -161,15 +195,15 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 // and the indexer has advanced within readyMaxStale.
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not ready", "reason": "store not ready"})
+		writeJSON(w, http.StatusServiceUnavailable, s.withBuildInfo(map[string]any{"status": "not ready", "reason": "store not ready"}))
 		return
 	}
 	st, err := s.store.IndexerStatus(r.Context())
 	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not ready", "reason": "database unavailable"})
+		writeJSON(w, http.StatusServiceUnavailable, s.withBuildInfo(map[string]any{"status": "not ready", "reason": "database unavailable"}))
 		return
 	}
-	body := map[string]any{"lag_ledgers": st.LagLedgers, "stale_seconds": st.StaleSeconds}
+	body := s.withBuildInfo(map[string]any{"lag_ledgers": st.LagLedgers, "stale_seconds": st.StaleSeconds})
 	if reason := readinessReason(st, s.readyMaxStale); reason != "" {
 		body["status"] = "not ready"
 		body["reason"] = reason
@@ -346,6 +380,12 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 // carries the same shape as the rows returned by GET /api/activity, so a client
 // can fall back to polling the identical contract. The connection closes when
 // the client disconnects or the server shuts down.
+//
+// Optional ?contract= and ?event= query params filter both live and replayed
+// events to exact matches. When a reconnect carries the standard Last-Event-ID
+// header, every missed row after that id is replayed from the store (with the
+// same filters applied) before live delivery continues. Every frame is tagged
+// with an id: line so the client can send it back as Last-Event-ID next time.
 func (s *Server) activityStream(w http.ResponseWriter, r *http.Request) {
 	if s.broker == nil {
 		writeError(w, http.StatusServiceUnavailable, "live activity stream is disabled")
@@ -356,8 +396,44 @@ func (s *Server) activityStream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "streaming unsupported")
 		return
 	}
-	ch, cancel := s.broker.Subscribe()
+
+	q := r.URL.Query()
+	contract := q.Get("contract")
+	eventName := q.Get("event")
+
+	lastID := int64(-1)
+	if raw := strings.TrimSpace(r.Header.Get("Last-Event-ID")); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id < 0 {
+			writeError(w, http.StatusBadRequest, "Last-Event-ID must be a non-negative integer")
+			return
+		}
+		lastID = id
+	}
+	if lastID >= 0 && s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "activity replay unavailable")
+		return
+	}
+
+	match := func(ev activity.Event) bool {
+		return (contract == "" || ev.Contract == contract) && (eventName == "" || ev.Event == eventName)
+	}
+
+	// Subscribe before the replay query so a live event recorded during the
+	// query is buffered instead of slipping through the gap. Duplicates between
+	// replay and live delivery are removed by the lastSent id check below.
+	ch, cancel := s.broker.SubscribeFiltered(match)
 	defer cancel()
+
+	var replay []activity.Event
+	if lastID >= 0 {
+		var err error
+		replay, err = s.replayActivity(r.Context(), lastID, contract, eventName)
+		if err != nil {
+			writeInternal(w, r, "replay activity", err)
+			return
+		}
+	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -372,6 +448,31 @@ func (s *Server) activityStream(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
+	lastSent := lastID
+	send := func(ev activity.Event) bool {
+		if ev.ID <= lastSent {
+			return true
+		}
+		frame, err := encodeSSE(ev)
+		if err != nil {
+			return true
+		}
+		// Write the whole SSE frame in one call so a failed write is caught:
+		// a broken connection should end the stream and release the broker
+		// subscription now, not spin until the request context cancels.
+		if _, err := w.Write(frame); err != nil {
+			return false
+		}
+		flusher.Flush()
+		lastSent = ev.ID
+		return true
+	}
+	for _, ev := range replay {
+		if !send(ev) {
+			return
+		}
+	}
+
 	ctx := r.Context()
 	for {
 		select {
@@ -381,21 +482,59 @@ func (s *Server) activityStream(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			data, err := json.Marshal(ev)
-			if err != nil {
-				continue
-			}
-			// Write the whole SSE frame in one call so a failed write is caught:
-			// a broken connection should end the stream and release the broker
-			// subscription now, not spin until the request context cancels.
-			frame := append([]byte("data: "), data...)
-			frame = append(frame, '\n', '\n')
-			if _, err := w.Write(frame); err != nil {
+			if !send(ev) {
 				return
 			}
-			flusher.Flush()
 		}
 	}
+}
+
+// replayActivity loads every stored activity row after afterID in ascending id
+// order, applying the same contract and event filters as the live stream. It
+// pages through the table in bounded batches so a long disconnect cannot build
+// one unbounded query result in memory.
+func (s *Server) replayActivity(ctx context.Context, afterID int64, contract, event string) ([]activity.Event, error) {
+	const batch = 500
+	var out []activity.Event
+	cursor := afterID
+	for {
+		rows, err := s.store.ActivityAfter(ctx, cursor, contract, event, batch)
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range rows {
+			out = append(out, activity.Event{
+				ID:       a.ID,
+				Ledger:   a.Ledger,
+				TxHash:   a.TxHash,
+				Contract: a.Contract,
+				Event:    a.Event,
+				Payload:  a.Payload,
+				SeenAt:   a.SeenAt,
+			})
+			cursor = a.ID
+		}
+		if len(rows) < batch {
+			return out, nil
+		}
+	}
+}
+
+// encodeSSE renders one activity event as a complete SSE frame carrying both
+// an id: line (for Last-Event-ID resume) and a data: line.
+func encodeSSE(ev activity.Event) ([]byte, error) {
+	data, err := json.Marshal(ev)
+	if err != nil {
+		return nil, err
+	}
+	frame := make([]byte, 0, len(data)+32)
+	frame = append(frame, "id: "...)
+	frame = strconv.AppendInt(frame, ev.ID, 10)
+	frame = append(frame, '\n')
+	frame = append(frame, "data: "...)
+	frame = append(frame, data...)
+	frame = append(frame, '\n', '\n')
+	return frame, nil
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {

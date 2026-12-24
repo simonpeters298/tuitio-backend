@@ -35,6 +35,7 @@ type Broker struct {
 	subscribers map[chan Event]struct{}
 	filters     map[chan Event]func(Event) bool
 	bufSize     int
+	closed      bool
 }
 
 // NewBroker returns a broker that keeps bufSize pending events per subscriber.
@@ -55,16 +56,14 @@ func NewBroker(bufSize int) *Broker {
 // disconnects (for example from r.Context().Done()) so the subscription is
 // reclaimed.
 func (b *Broker) Subscribe() (<-chan Event, func()) {
-	return b.SubscribeFiltered(nil)
-}
-
-// SubscribeFiltered registers a subscriber that only receives events for which
-// match returns true. A nil match accepts every event, identical to Subscribe.
-// Filtered-out events never enter the subscriber's buffer, so a client that
-// cares about one contract or event type does not pay for unrelated traffic.
-func (b *Broker) SubscribeFiltered(match func(Event) bool) (<-chan Event, func()) {
-	ch := make(chan Event, b.bufSize)
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		closedCh := make(chan Event)
+		close(closedCh)
+		return closedCh, func() {}
+	}
+	ch := make(chan Event, b.bufSize)
 	b.subscribers[ch] = struct{}{}
 	if match != nil {
 		b.filters[ch] = match
@@ -109,5 +108,24 @@ func (b *Broker) Publish(ev Event) {
 			default:
 			}
 		}
+	}
+}
+
+// Close disconnects every current subscriber by closing its channel, which
+// makes a blocked SSE handler's receive return immediately with ok=false so
+// it can end the stream and release the connection. It is meant to run on
+// server shutdown so SSE clients are dropped cleanly instead of being cut off
+// mid-write when the process exits. Subsequent Subscribe calls get an
+// already-closed channel, since the broker has nothing left to publish to.
+func (b *Broker) Close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	b.closed = true
+	for ch := range b.subscribers {
+		close(ch)
+		delete(b.subscribers, ch)
 	}
 }
